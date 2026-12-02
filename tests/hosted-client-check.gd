@@ -123,6 +123,39 @@ func _run() -> void:
 	await _wait_for("offline deadline", func(): return offline.status.text == "Server offline")
 	assert(offline.refresh_btn.text == "Retry" and offline_event.at - offline_at <= 5350)
 	assert(bob.connection == Client.Connection.DIRECTORY)
+	# Play Solo with a dead directory: every role starts a three-player crew, late directory callbacks cannot
+	# interrupt it, the pause overlay hides the phase banner, and leaving restores a working online title.
+	for role in [2, 1, 0]:
+		offline.role_opt.selected = role
+		offline.solo_btn.pressed.emit()
+		assert(offline.solo and offline.sim != null and offline.sim.phase == "day" and offline.sim.players.size() == 3)
+		assert(offline.sim.players[1].role == role, "solo keeps the selected role")
+		assert(offline.sim.players.values().filter(func(p): return p.role == 2).size() == 1, "solo crew always has an Engineer")
+		assert(offline.sim.players.values().filter(func(p): return p.bot).size() == 2, "two bots fill the crew")
+		await _wait_for("solo match reaches the renderer", func(): return offline.snap.get("ph") == "day" and offline.snap.ps.size() == 3)
+		if role == 2:
+			offline._reservation_rejected("lobby_offline")
+			offline._on_assignment({"udpEndpoint": {"port": alice.assigned_port}})
+			offline._worker_disconnected()
+			await create_timer(0.1).timeout
+			assert(offline.solo and offline.sim != null and offline.snap.get("ph") == "day" and offline.notice == "")
+			offline.escape_key()
+			assert(offline.paused)
+			await process_frame
+			await process_frame
+			assert(not offline.banner.visible)
+			offline.escape_key()
+			assert(not offline.paused)
+			await process_frame
+			await process_frame
+			assert(offline.banner.visible)
+		offline._back_to_menu("Left the match")
+		await _wait_for("title restored after solo", func(): return offline.snap.is_empty() and not offline.solo and offline.solo_btn.visible)
+	offline.play_btn.pressed.emit()
+	await _wait_for("online Play still opens the directory", func(): return offline.directory_open and offline.status.text == "Connecting…")
+	offline.cancel_btn.pressed.emit()
+	await _wait_for("Cancel returns to the title", func(): return not offline.directory_open and offline.connection == Client.Connection.DIRECTORY)
+	print("Solo from an offline directory in all three roles, pause banner guard, departure and online retry passed")
 	await create_timer(1.05).timeout # Give the next request burst its own directory rate-limit window.
 	bob.assignment_behavior = "cancel"
 	bob._request_room(room)
@@ -221,6 +254,25 @@ func _run() -> void:
 	assert(ellis.connection == Client.Connection.DIRECTORY and ellis.admission.is_empty())
 	await _wait_for("active match", func(): return _phase(bob, "playing") and bob.snap.ps[bob.my_id][24] > 0)
 	assert(bob.local_tp != waiting_tp and bob.worker_ack > 0)
+	var healer: Array = bob.snap.ps[bob.my_id]
+	assert(healer[1] == 1 and healer[10] == 3)
+	bob.act("flask", healer[2])
+	await _wait_for("managed full-health flask cast", func(): return bob.snap.ps[bob.my_id][16] == "At full health")
+	assert(bob.snap.ps[bob.my_id][10] == 3)
+	alice.act("vote")
+	await _wait_for("all clients see the day voter", func():
+		return crew.all(func(client):
+			return client.snap.get("voters", []) == [alice.my_id] and client.snap.votes == 1
+		)
+	)
+	bob.act("vote")
+	await _wait_for("two early votes stay in Day", func():
+		return crew.all(func(client):
+			return client.snap.votes == 2 and client.snap.ph == "day" and client.snap.room.votes == 0
+		)
+	)
+	bob.act("vote")
+	await _wait_for("withdrawn day vote", func(): return bob.snap.get("voters", []) == [alice.my_id])
 	var before_move: Vector2 = bob.snap.ps[bob.my_id][2]
 	bob.local_pos += Vector2.RIGHT * 900.0
 	await _wait_for("worker corrects arbitrary client position", func(): return bob.local_pos.distance_to(before_move) < 100.0)
@@ -235,6 +287,7 @@ func _run() -> void:
 	var alice_id := alice.my_id
 	alice._back_to_menu("Left the room")
 	await _wait_for("leader succession and first vote", func(): return _step(bob, "continue") and bob.snap.leader == bob.my_id)
+	assert(bob.snap.voters.is_empty() and bob.snap.room.votes == 0)
 	await _wait_for("directory shows the successor's name", func(): return guest.directory.rooms[room].name == "Bob")
 	var paused_tp: int = bob.local_tp
 	var match_time: float = bob.snap.t
@@ -252,8 +305,11 @@ func _run() -> void:
 	await _wait_for("resume countdown", func(): return _step(bob, "countdown"))
 	bob._timeout_ui()
 	assert(bob.vote_title.text.begins_with("Resume in") and bob.snap.t == match_time)
-	await _wait_for("play resumed with replacement", func(): return _phase(bob, "playing") and alice_id in bob.snap.room.bots)
-	assert(bob.local_tp > paused_tp and bob.snap.t < match_time and not bob.snap.room.noEngineer)
+	# The worker may publish the replacement and clear the pause before the first resumed simulation tick.
+	await _wait_for("play resumed with replacement", func():
+		return _phase(bob, "playing") and alice_id in bob.snap.room.bots and bob.snap.t < match_time
+	)
+	assert(bob.local_tp > paused_tp and not bob.snap.room.noEngineer)
 	assert(_phase(carol, "waiting") and carol.snap.leader == carol.my_id)
 	dana._back_to_menu("Left the room")
 	await _wait_for("second pause", func(): return _step(bob, "continue"))

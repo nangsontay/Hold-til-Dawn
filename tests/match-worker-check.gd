@@ -17,6 +17,8 @@ var failures := 0
 func _initialize() -> void:
 	_check_admission()
 	_check_demo_bots()
+	_check_lobby_labels()
+	_check_flask_dispatch()
 	_check_sim_action_guards()
 	_check_match()
 	_check_chest_snapshots()
@@ -192,6 +194,12 @@ func _check_demo_bots() -> void:
 	var w := _worker()
 	w.development = true
 	_join(w, 2, 0)
+	var client := Main.new()
+	client.build_ui()
+	client.my_id = 2
+	client.snap = w.snapshot(0)
+	client.lobby_ui()
+	check(client.bot_row.visible and not client.bot_buttons[0].disabled, "development worker offers Add Bot to the leader")
 	w.action(2, "add_bot", 0)
 	check(w.sim.players.size() == 2 and w.snapshot(0).room.bots == [-1] and w.sim.players[-1].role == 2, "leader adds Engineer bot to snapshot")
 	check(w._report().bots == 1 and w._report().available == 3, "bot occupies directory seat")
@@ -212,6 +220,10 @@ func _check_demo_bots() -> void:
 	check(w.state() == "playing", "ready human and Engineer bot can development start")
 	var production := _worker()
 	_join(production, 2, 2)
+	client.snap = production.snapshot(0)
+	client.lobby_ui()
+	check(not client.bot_row.visible and not client.roster[1].meta.text.contains("bot"), "production lobby hides bot controls and hints on a debug client")
+	client.free()
 	production.action(2, "add_bot", 0)
 	production.action(2, "ready", true)
 	production.action(2, "start", 0)
@@ -226,6 +238,90 @@ func _check_demo_bots() -> void:
 	check(succession.sim.leader() == 3, "bot never becomes leader")
 	succession.disconnected(3, 0)
 	check(succession.sim.players.is_empty(), "bots leave with last human")
+
+
+func _check_lobby_labels() -> void:
+	# Direct ENet: the local row says You, remote humans Crew, bots AI teammate. A managed room reports
+	# readiness instead. The phase banner hides under the solo pause overlay with its own guard.
+	var client := Main.new()
+	client.build_ui()
+	client.my_id = 2
+	client.snap = {"ph": "lobby", "leader": 2, "mode": 0, "msg": "",
+		"ps": {2: ["Alice", 2], 3: ["Bob", 1], -1: ["Bot Scout", 0]}}
+	client.lobby_ui()
+	check(client.roster[0].meta.text == "Engineer  ·  You", "direct lobby labels the local row You")
+	check(client.roster[1].meta.text == "Healer  ·  Crew", "direct lobby labels a remote human Crew")
+	check(client.roster[2].meta.text == "Scout  ·  AI teammate", "direct lobby labels a negative-id bot AI teammate")
+	# A managed room marks both negative-id and managed bot identifiers as AI, and shows human readiness.
+	client.connection = Main.Connection.CREW
+	client.snap = {"ph": "lobby", "leader": 2, "mode": 0, "msg": "", "room": {"ready": [2], "bots": [4]},
+		"ps": {2: ["Alice", 2], 3: ["Bob", 1], 4: ["Bot Healer", 1]}}
+	client.lobby_ui()
+	check(client.roster[0].meta.text == "Engineer  ·  Ready", "managed lobby shows the local player's Ready state")
+	check(client.roster[1].meta.text == "Healer  ·  Not ready", "managed lobby shows a waiting human's state")
+	check(client.roster[2].meta.text == "Healer  ·  AI teammate", "a managed bot identifier still reads AI teammate")
+	check(client.roster.map(func(r): return r.meta.text).filter(func(s): return s.ends_with("·  You")).is_empty(),
+		"a managed lobby never labels a remote row You")
+	# The same rows from a real direct lobby snapshot: one You per client, and only that client's row.
+	var direct := GameSim.new()
+	for id in [1, 2, 3]:
+		direct.add_player(id, "Player%d" % id, 2 - id + 1)
+	direct.action(1, "add_bot", 0)
+	var lobby_snap: Dictionary = direct.snapshot()
+	client.connection = Main.Connection.DIRECTORY
+	var seen_you := 0
+	for id in [1, 2, 3]:
+		client.my_id = id
+		client.snap = lobby_snap
+		client.lobby_ui()
+		var labels: Array = client.roster.map(func(r): return r.meta.text)
+		var you_rows: Array = labels.filter(func(t): return t.ends_with("·  You"))
+		seen_you += you_rows.size()
+		check(you_rows.size() == 1 and client.roster[id - 1].meta.text.ends_with("·  You"), "client %d marks exactly its own row You" % id)
+		check(labels.filter(func(t): return t.ends_with("·  Crew")).size() == 2, "client %d marks the two remote humans Crew" % id)
+		check(labels.filter(func(t): return t.ends_with("·  AI teammate")).size() == 1, "client %d marks the lobby bot AI teammate" % id)
+	check(seen_you == 3, "a direct lobby shows exactly one You per client and none twice")
+	# Banner guard: visible in a live match, gone under the solo pause overlay, unchanged by the HUD layout.
+	client.connection = Main.Connection.DIRECTORY
+	client.snap = {"ph": "night"}
+	client.paused = false
+	check(client.phase_banner_visible("night"), "the phase banner shows during a live phase")
+	client.paused = true
+	check(not client.phase_banner_visible("night"), "the phase banner hides while the solo pause overlay is open")
+	client.paused = false
+	check(client.phase_banner_visible("result") == false and client.phase_banner_visible("lobby") == false,
+		"the phase banner stays off outside a running match")
+	client.snap = {"ph": "result", "result": [false, "Generator destroyed at door A", 2]}
+	check(not client.result_without_winner() and not client.phase_banner_visible("result") and client.result_triple() == client.snap.result,
+		"solo result arrays display as wins or losses without a vote banner")
+	client.snap = {"ph": "result", "result": "no_winner", "result_info": [false, "Match ended by vote", 2]}
+	check(client.result_without_winner() and client.phase_banner_visible("result") and client.result_triple() == client.snap.result_info,
+		"managed vote results keep the neutral banner and result details")
+	client.free()
+
+
+func _check_flask_dispatch() -> void:
+	# The managed worker dispatches "flask" into GameSim.action, so the same charge guard must hold for a room.
+	var w := _worker()
+	_join(w, 2, 2)
+	_join(w, 3, 1)
+	_ready_all(w)
+	w.action(2, "start", 0)
+	check(w.state() == "playing", "managed room starts with an Engineer and Healer")
+	var healer: Dictionary = w.sim.players[3]
+	var eng: Dictionary = w.sim.players[2]
+	eng.hp = 40.0
+	eng.pos = healer.pos + Vector2(GameSim.T, 0)
+	healer.hp = healer.maxhp
+	healer.flasks = 3
+	w.action(3, "flask", eng.pos)
+	check(eng.hp < eng.maxhp and healer.flasks == 2, "a managed cast through the worker heals an injured ally once")
+	eng.hp = eng.maxhp
+	w.action(3, "flask", eng.pos)
+	check(eng.hp == eng.maxhp and healer.flasks == 2, "a managed cast at full health keeps the charge")
+	healer.hp = healer.maxhp * 0.5
+	w.action(3, "flask", eng.pos)
+	check(healer.hp == healer.maxhp * 0.5 and healer.flasks == 2, "the aimed ally decides the managed charge, not the hurt caster")
 
 
 func _check_match() -> void:

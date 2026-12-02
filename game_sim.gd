@@ -1,6 +1,8 @@
 class_name GameSim
 extends RefCounted
 
+signal rescue_progress(actor_id: int, target_id: int, progress: float)
+
 # ---- GameSim.cs
 # Owner: Pham Minh Hieu. Server-only match rules (GDD chapters 2-3): the public API used by the network
 # (AddPlayer, RemovePlayer, Input, Action, Tick, Snapshot), core constants, match state and crafting.
@@ -71,6 +73,8 @@ var n0 = 1
 var rng = RandomNumberGenerator.new()
 # bot teammates (src/ai/bots.gd) drive themselves through this reference
 const Bots = preload("res://src/ai/bots.gd")
+var bot_decision_policy: Callable
+var bot_squad
 
 func leader() -> int:
 	for id in order:
@@ -243,15 +247,20 @@ func action(id, kind, arg) -> void:
 			enemies.clear()
 			t = 0.0
 
-func start_match() -> String:
+func start_match(replay_seed: Variant = null) -> String:
 	var eng = false
 	for p in players.values():
 		if p.role == 2:
 			eng = true
 	if not eng:
 		return "Need at least one Engineer"
+	if bot_squad != null:
+		bot_squad.reset()
 	# ponytail: GDD wants 3-5 players, all Ready (BAL-01, card H08); 1+ allowed until the Ready lobby exists.
-	rng.randomize()
+	if replay_seed == null:
+		rng.randomize()
+	else:
+		rng.seed = int(replay_seed)
 	seed_at_start = int(rng.seed)
 	n0 = players.size()
 	k = 1
@@ -343,7 +352,7 @@ func snapshot() -> Variant:
 	for id in players:
 		var p = players[id]
 		ps[id] = [p.name, p.role, p.pos, p.hp, p.maxhp, p.state, p.bleed, p.inv, p.weapon, p.armour, p.flasks, p.swing > 0, p.aim, p.channel, p.revive_p, p.tp, p.note if p.note_t > 0 else "", p.kills, p.dmg, p.inside, p.entry, p.gather_acc, p.activity, p.activity_target, p.input_sequence, p.sel, p.craft_idx, p.craft_t / player_craft_duration(p, int(p.craft_idx)) if p.craft_idx >= 0 else 0.0, p.revives, p.taken, p.get("haste_until", 0.0) > clock, p.get("repair_kit_t", 0.0), p.open_chest, p.unlock_chest, float(p.unlock_t) / CHEST_UNLOCK_TIME, p.chest_use_seq]
-	return {"ph": phase, "t": t, "k": k, "base": base_hp, "doors": doors, "active": active, "ps": ps, "en": enemies.map(func(e): return [e.id, e.type, e.pos, e.hp, e.maxhp, e.r, e.get("kind", -1), self.boss_look(e), e.get("face", 0.0), e.get("swing", 0.0) > 0, e.get("stun_until", 0.0) > clock, e.get("slow_until", 0.0) > clock]), "proj": proj.map(func(b): return [b.pos, b.get("kind", "spit")]), "tele": tele.map(func(tl): return [tl.pos, tl.r, tl.t / tl.dur, tl.kind, tl.end, tl.ang, tl.spread]), "nodes": snapshot_nodes(), "drops": drops.map(func(d): return [d.pos, d.item, d.n, d.ttl]), "msg": msg if msg_t > 0 or phase == "result" else "", "unlock": unlock, "votes": votes.size(), "need": ceili(0.6 * self.humans()), "leader": self.leader(), "mode": mode, "ext": ext, "pads": pad_clear, "broken": broken, "dpause": door_pause.map(func(v): return v > 0), "inside_en": self.enemy_inside(), "tw": towers.filter(func(tw): return tw != null).map(func(tw): return [tw.slot, tw.pos, tw.hp, tw.wrecked, tw.target != null, tw.target if tw.target != null else Vector2.ZERO]), "free_tower": free_tower, "nq": [night_killed(), night_quota], "sup": supply_snapshot(), "chests": chest_contents_snapshot(), "rescue": rescue_snapshot(), "construction": construction_snapshot(), "boss_next": self.boss_kind_for(k) if k == 2 or k == 4 else -1, "sto": storage, "walls": built_walls.map(func(w): return [w.pos, w.vert, w.hp, w.maxhp, w.kind]), "result": result, "result_info": result_info, "tactical": tactical_snapshot(), "arrows": arrows.map(func(a): return [a.pos, a.vel.angle(), a.get("explosive", false)])}
+	return {"ph": phase, "t": t, "k": k, "base": base_hp, "doors": doors, "active": active, "ps": ps, "en": enemies.map(func(e): return [e.id, e.type, e.pos, e.hp, e.maxhp, e.r, e.get("kind", -1), self.boss_look(e), e.get("face", 0.0), e.get("swing", 0.0) > 0, e.get("stun_until", 0.0) > clock, e.get("slow_until", 0.0) > clock]), "proj": proj.map(func(b): return [b.pos, b.get("kind", "spit")]), "tele": tele.map(func(tl): return [tl.pos, tl.r, tl.t / tl.dur, tl.kind, tl.end, tl.ang, tl.spread]), "nodes": snapshot_nodes(), "drops": drops.map(func(d): return [d.pos, d.item, d.n, d.ttl]), "msg": msg if msg_t > 0 or phase == "result" else "", "unlock": unlock, "votes": votes.size(), "need": ceili(0.6 * self.humans()), "voters": votes.keys(), "leader": self.leader(), "mode": mode, "ext": ext, "pads": pad_clear, "broken": broken, "dpause": door_pause.map(func(v): return v > 0), "inside_en": self.enemy_inside(), "tw": towers.filter(func(tw): return tw != null).map(func(tw): return [tw.slot, tw.pos, tw.hp, tw.wrecked, tw.target != null, tw.target if tw.target != null else Vector2.ZERO]), "free_tower": free_tower, "nq": [night_killed(), night_quota], "sup": supply_snapshot(), "chests": chest_contents_snapshot(), "rescue": rescue_snapshot(), "construction": construction_snapshot(), "boss_next": self.boss_kind_for(k) if k == 2 or k == 4 else -1, "sto": storage, "walls": built_walls.map(func(w): return [w.pos, w.vert, w.hp, w.maxhp, w.kind]), "result": result, "result_info": result_info, "tactical": tactical_snapshot(), "arrows": arrows.map(func(a): return [a.pos, a.vel.angle(), a.get("explosive", false)])}
 const WALL_IN = 12.0
 const WALL_OUT = 6.0
 const DOOR_GAP = 1.2 * T
@@ -1916,6 +1925,7 @@ func reset_player(p) -> void:
 	p.revive_p = 0.0
 	p.gather_acc = 0.0
 	p.repair_acc = 0.0
+	p.door_wood_used = 0
 	p.aim = 0.0
 	p.atk = false
 	p.inter = false
@@ -1941,6 +1951,8 @@ func reset_player(p) -> void:
 	p.awaiting_resume_input = false
 	# index of the resource node a bot is gathering
 	p.bot_node = -1
+	p.erase("gather_candidates")
+	p.erase("bot_rescue_id")
 	# spawn beside the lighthouse, left or right (behind it the sprite hides you), in front of the workbench
 	# and the storage chest by the north wall
 	var side: float = -1.0 if rng.randf() < 0.5 else 1.0
@@ -2132,12 +2144,14 @@ func hit(e, dmg, p) -> void:
 
 func interact(p, dt) -> void:
 	var replacement: bool = p.get("replacement", false)
+	var rescue_id = p.get("bot_rescue_id") if p.bot else null
 	for q in players.values():
 		# a replacement only revives when it is the Healer; the crew's own bots are free to revive
-		if (not replacement or p.role == 1) and q.state == 1 and q.id != p.id and q.pos.distance_to(p.pos) <= 1.5 * T and self.line_clear(p.pos, q.pos):
+		if (rescue_id == null or rescue_id == q.id) and (not replacement or p.role == 1) and q.state == 1 and q.id != p.id and q.pos.distance_to(p.pos) <= 1.5 * T and self.line_clear(p.pos, q.pos):
 			p.activity = "revive"
 			p.activity_target = q.pos
 			p.revive_p += dt / (10.0 if p.role == 1 else 20.0)
+			rescue_progress.emit(p.id, q.id, p.revive_p)
 			if p.revive_p >= 1.0:
 				p.revive_p = 0.0
 				q.state = 0
@@ -2149,10 +2163,11 @@ func interact(p, dt) -> void:
 	# a Revival kit is carried to a dead teammate's body and used there: hold E for REVIVE_KIT_TIME
 	if (not replacement or p.role == 1) and self.count(p, "revive") > 0:
 		for q in players.values():
-			if q.state == 2 and q.id != p.id and q.pos.distance_to(p.pos) <= 1.5 * T and self.line_clear(p.pos, q.pos):
+			if (rescue_id == null or rescue_id == q.id) and q.state == 2 and q.id != p.id and q.pos.distance_to(p.pos) <= 1.5 * T and self.line_clear(p.pos, q.pos):
 				p.activity = "revive"
 				p.activity_target = q.pos
 				p.revive_p += dt / REVIVE_KIT_TIME
+				rescue_progress.emit(p.id, q.id, p.revive_p)
 				if p.revive_p >= 1.0 and self.take(p, "revive", 1):
 					# MEC-07: back where they fell, with 50% HP
 					p.revive_p = 0.0
@@ -2183,7 +2198,8 @@ func interact(p, dt) -> void:
 				p.repair_acc += amt
 				if p.repair_acc >= 10.0:
 					p.repair_acc -= 10.0
-					self.take(p, "wood", 1)
+					if self.take(p, "wood", 1):
+						p.door_wood_used = int(p.get("door_wood_used", 0)) + 1
 				return
 		for tw in towers:
 			if tw != null and p.pos.distance_to(tw.pos) <= 1.5 * T:
@@ -2247,13 +2263,18 @@ func hurt(p, dmg) -> void:
 		p.bleed = 30.0
 		self.say("%s is down" % [p.name])
 
-func flask(p, aim_point) -> void:
+func flask(p, aim_point, recipient = null) -> void:
 	if p.role != 1 or p.flasks <= 0 or p.state != 0:
 		return
 	var target = p
 	for q in players.values():
-		if q.state == 0 and q.id != p.id and q.pos.distance_to(p.pos) <= 3 * T and q.pos.distance_to(aim_point) < T:
+		if q.state == 0 and q.id != p.id and (recipient == null or q.id == recipient) and q.pos.distance_to(p.pos) <= 3 * T and q.pos.distance_to(aim_point) < T:
 			target = q
+	if recipient != null and recipient != target.id:
+		return
+	if target.hp >= target.maxhp:
+		note(p, "At full health")
+		return
 	target.hp = minf(target.maxhp, target.hp + 40.0)
 	p.flasks -= 1
 

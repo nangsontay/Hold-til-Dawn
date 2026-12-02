@@ -63,6 +63,8 @@ static func free_stack_space(slots: Array, item: String) -> int:
 
 static func tick(sim, dt) -> void:
 	var playing: bool = sim.phase in ["day", "dusk", "night"]
+	if playing and sim.bot_squad != null:
+		sim.bot_squad.update(sim)
 	var slot = 0
 	for p in sim.players.values():
 		if not p.bot:
@@ -70,6 +72,8 @@ static func tick(sim, dt) -> void:
 		p.atk = false
 		p.inter = false
 		p.ent = false
+		var rescue_id = p.get("bot_rescue_id")
+		p.erase("bot_rescue_id")
 		p.nav_t = p.get("nav_t", 0.0) - dt
 		p.bot_cd -= dt
 		if playing and p.state == 0:
@@ -77,6 +81,8 @@ static func tick(sim, dt) -> void:
 				think_replacement(sim, p, dt)
 			else:
 				think(sim, p, slot, dt)
+		if p.revive_p > 0 and rescue_id != p.get("bot_rescue_id"):
+			p.revive_p = 0.0
 		slot += 1
 
 static func think(sim, p, slot, dt) -> void:
@@ -88,41 +94,46 @@ static func think(sim, p, slot, dt) -> void:
 			return
 	var foe_ = foe(sim, p, post_)
 	var foe_d: float = INF if foe_ == null else p.pos.distance_to(foe_.pos)
+	if sim.bot_squad != null and sim.bot_squad.model_first:
+		sim.bot_squad.run_first(sim, p, post_, foe_, dt)
+		return
 	if use_tactical_items(sim, p, foe_, foe_d):
 		return
 	# downed teammates, and dead ones once the bot carries a Revival kit
 	var kit: bool = sim.count(p, "revive") > 0
-	var down = nearest(sim, p, func(q): return q.state == 1 or kit and q.state == 2, (200.0 if kit else 25.0) * T)
-	if down != null and foe_d > 2.5 * T:
+	var squad = sim.bot_squad
+	var down = null
+	if foe_d > 2.5 * T:
+		if squad == null:
+			down = rescue_target(sim, p, func(q): return q.state == 1 or kit and q.state == 2, (200.0 if kit else 25.0) * T)
+		else:
+			down = nearest(sim, p, func(q): return (q.state == 1 or kit and q.state == 2) and not squad.protects_rescue(p, q), 2.5 * T)
+			if down != null:
+				p.bot_rescue_id = down.id
+	if down != null:
 		if p.pos.distance_to(down.pos) > 1.0 * T:
 			move(sim, p, down.pos, dt)
 		else:
 			p.inter = true
 		return
-	if p.role == 1 and p.flasks > 0 and p.bot_cd <= 0:
-		var hurt = nearest(sim, p, func(q): return q.state == 0 and q.hp < FLASK_AT * q.maxhp, 3.0 * T)
-		if hurt != null or p.hp < FLASK_AT * p.maxhp:
-			sim.flask(p, hurt.pos if hurt != null else p.pos)
-			p.bot_cd = 1.0
-	if p.hp < BANDAGE_AT * p.maxhp and sim.count(p, "bandage") > 0 and p.channel <= 0 and foe_d > 3.0 * T:
-		sim.action(p.id, "bandage", 0)
-	if p.channel > 0 and foe_d > 1.5 * T:
+	if heal_nearby(sim, p, foe_d):
 		return
 	if p.get("tower_build_t", 0.0) > 0:
 		return
+	if squad != null and squad.run_priority(sim, p, dt, foe_d):
+		return
 	if foe_ != null:
-		var weapon_reach: float = float(GameSim.WEAPON_STATS[sim.weapon_of(p)][2])
-		var reach: float = float((weapon_reach - 0.25) * T + foe_.r)
-		if foe_d > reach:
-			move(sim, p, foe_.pos, dt)
-		p.aim = (foe_.pos - p.pos).angle()
-		p.atk = p.pos.distance_to(foe_.pos) <= weapon_reach * T + foe_.r
+		engage(sim, p, foe_, dt)
 		return
 	if p.role == 1 and sim.phase != "day":
 		var far = nearest(sim, p, func(q): return q.state == 0 and q.hp < FLASK_AT * q.maxhp, 10.0 * T)
 		if far != null and p.flasks > 0:
 			move(sim, p, far.pos, dt)
 			return
+	if squad != null:
+		if not squad.run(sim, p, dt) and sim.phase != "day":
+			move(sim, p, post_, dt)
+		return
 	if p.role == 2 and sim.count(p, "wood") > 0 and repair(sim, p, dt):
 		return
 	if sim.phase == "day" and fetch_rescue_by_day(sim, p, dt):
@@ -139,6 +150,27 @@ static func think(sim, p, slot, dt) -> void:
 			move(sim, p, post_, dt)
 		else:
 			p.aim = (post_ - Vector2.ZERO).angle()
+
+static func heal_nearby(sim, p, foe_d: float, target_flask := false) -> bool:
+	if p.role == 1 and p.flasks > 0 and p.bot_cd <= 0:
+		var hurt = nearest(sim, p, func(q): return q.state == 0 and q.hp < FLASK_AT * q.maxhp, 3.0 * T)
+		if hurt != null or p.hp < FLASK_AT * p.maxhp:
+			var target = hurt if hurt != null else p
+			sim.flask(p, target.pos, target.id if target_flask else null)
+			p.bot_cd = 1.0
+	if p.hp < BANDAGE_AT * p.maxhp and sim.count(p, "bandage") > 0 and p.channel <= 0 and foe_d > 3.0 * T:
+		sim.action(p.id, "bandage", 0)
+	return p.channel > 0 and foe_d > 1.5 * T
+
+
+static func engage(sim, p, foe_, dt) -> void:
+	var weapon_reach: float = float(GameSim.WEAPON_STATS[sim.weapon_of(p)][2])
+	var reach: float = (weapon_reach - 0.25) * T + foe_.r
+	if p.pos.distance_to(foe_.pos) > reach:
+		move(sim, p, foe_.pos, dt)
+	p.aim = (foe_.pos - p.pos).angle()
+	p.atk = p.pos.distance_to(foe_.pos) <= weapon_reach * T + foe_.r
+
 
 # walks to the nearest supply still out there; false when none is left
 static func fetch_supply(sim, p, dt) -> bool:
@@ -176,7 +208,7 @@ static func think_replacement(sim, p, dt) -> void:
 		move(sim, p, edge + (p.pos - edge).limit_length(GameSim.SAFE_D - T), dt)
 		return
 	if p.role == 1:
-		var down = nearest(sim, p, func(q):
+		var down = rescue_target(sim, p, func(q):
 			return q.state == 1 and GameSim.wall_dist(q.pos) <= GameSim.SAFE_D and (sim.phase != "night" or not GameSim.inside_base(q.pos, BODY)), 8.0 * T)
 		if down != null:
 			p.inter = p.pos.distance_to(down.pos) <= T and sim.line_clear(p.pos, down.pos)
@@ -223,6 +255,7 @@ static func think_replacement(sim, p, dt) -> void:
 		if near_ < fewest:
 			door = i
 			fewest = near_
+	door = choose_target(sim, p, "guard", sim.active, door)
 	var door_pos: Vector2 = Vector2(GameSim.DOOR_POS[door])
 	var foe_ = foe(sim, p, door_pos)
 	if foe_ != null:
@@ -238,6 +271,9 @@ static func post(sim, p, slot) -> Variant:
 	# Bots share out the attacked doors and stand side by side in front of them; the Engineer stays closer.
 	var act = sim.active if not sim.active.is_empty() else [0]
 	var d: int = int(act[slot % act.size()])
+	if sim.phase != "day":
+		var assigned: int = sim.bot_squad.assigned_door(p) if sim.bot_squad != null else -1
+		d = assigned if assigned >= 0 else choose_target(sim, p, "guard", act, d)
 	var dir: Vector2 = Vector2(GameSim.DOOR_DIR[d])
 	var out = (2.0 if p.role == 2 else 3.0) * T
 	if sim.k == 5:
@@ -276,24 +312,51 @@ static func nearest(sim, p, pred, radius) -> Variant:
 				best = q
 	return best
 
+static func rescue_target(sim, p, eligible: Callable, radius: float) -> Variant:
+	var nearest_ = nearest(sim, p, eligible, radius)
+	if nearest_ == null or not sim.bot_decision_policy.is_valid():
+		return nearest_
+	var candidates: Array[int] = []
+	for q in sim.players.values():
+		if q.id == p.id or p.pos.distance_to(q.pos) > radius or not eligible.call(q):
+			continue
+		if p.revive_p > 0 and p.activity == "revive" and p.activity_target == q.pos:
+			p.bot_rescue_id = q.id
+			return q
+		candidates.append(int(q.id))
+	p.bot_rescue_id = choose_target(sim, p, "rescue", candidates, int(nearest_.id))
+	return sim.players[p.bot_rescue_id]
+
 static func repair(sim, p, dt) -> Variant:
 	# The nearest door below full (30% cap once broken) that can be repaired now; stands just outside it.
 	var best = -1
+	var candidates: Array[int] = []
 	var replacement: bool = p.get("replacement", false)
 	for i in 3:
 		var cap: float = float(GameSim.DOOR_HP * (0.3 if sim.broken[i] else 1.0))
 		if sim.doors[i] >= cap - 1.0 or sim.door_pause[i] > 0 or sim.broken[i] and sim.enemy_inside():
 			continue
+		candidates.append(i)
 		if best < 0 or (sim.doors[i] < sim.doors[best] if replacement else p.pos.distance_to(GameSim.DOOR_POS[i]) < p.pos.distance_to(GameSim.DOOR_POS[best])):
 			best = i
 	if best < 0:
 		return false
-	var spot: Vector2 = Vector2(GameSim.DOOR_POS[best] + GameSim.DOOR_DIR[best] * 1.0 * T)
+	best = choose_target(sim, p, "repair", candidates, best)
+	return repair_door(sim, p, dt, best)
+
+static func repair_door(sim, p, dt, door: int) -> bool:
+	var spot: Vector2 = Vector2(GameSim.DOOR_POS[door] + GameSim.DOOR_DIR[door] * 1.0 * T)
 	if p.pos.distance_to(spot) > 0.3 * T:
 		move(sim, p, spot, dt)
 	else:
 		p.inter = true
 	return true
+
+static func choose_target(sim, p, task: String, candidates: Array, fallback: int) -> int:
+	if candidates.size() < 2 or not sim.bot_decision_policy.is_valid():
+		return fallback
+	var chosen: int = sim.bot_decision_policy.call(sim, p, task, candidates, fallback)
+	return chosen if chosen in candidates else fallback
 
 static func gather(sim, p, dt) -> void:
 	var i: int = int(p.bot_node)
@@ -301,6 +364,17 @@ static func gather(sim, p, dt) -> void:
 	if i < 0 or i >= sim.nodes.size() or not can_gather(sim, p, sim.nodes[i]):
 		i = pick_node(sim, p)
 		p.bot_node = i
+	if i < 0:
+		return
+	if p.pos.distance_to(sim.nodes[i].pos) > 1.0 * T and p.has("gather_candidates"):
+		var candidates: Array = p.gather_candidates.filter(func(node): return node < sim.nodes.size() and can_gather(sim, p, sim.nodes[node]) and not sim.players.values().any(func(q): return q.bot and q.id != p.id and q.bot_node == node))
+		if candidates.is_empty():
+			i = pick_node(sim, p)
+		else:
+			i = choose_target(sim, p, "gather", candidates, i if i in candidates else int(candidates[0]))
+		p.bot_node = i
+	else:
+		p.erase("gather_candidates")
 	if i < 0:
 		return
 	var nd = sim.nodes[i]
@@ -323,6 +397,8 @@ static func pick_node(sim, p) -> Variant:
 			taken.append(q.bot_node)
 	var best = -1
 	var best_s = INF
+	var shortlisted := []
+	var advise: bool = sim.bot_decision_policy.is_valid()
 	for i in sim.nodes.size():
 		var nd = sim.nodes[i]
 		if i in taken or not can_gather(sim, p, nd):
@@ -332,9 +408,16 @@ static func pick_node(sim, p) -> Variant:
 			if missing >= 0 and nd.type != missing:
 				continue
 		var s: float = float(p.pos.distance_to(nd.pos) - (12.0 * T if nd.type == GATHER[p.role] else 0.0))
+		if advise and (shortlisted.size() < 3 or s < shortlisted.back()[1]):
+			shortlisted.append([i, s])
+			shortlisted.sort_custom(func(a, b): return a[1] < b[1] or a[1] == b[1] and a[0] < b[0])
+			if shortlisted.size() > 3:
+				shortlisted.pop_back()
 		if s < best_s:
 			best_s = s
 			best = i
+	if advise:
+		p.gather_candidates = shortlisted.map(func(entry): return entry[0])
 	return best
 
 static func craft(sim, p) -> void:

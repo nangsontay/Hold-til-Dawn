@@ -69,7 +69,7 @@ Clone with `git clone --recurse-submodules <game-repository-url>`, or run `git s
    godot --path . -- --lobby-url=ws://127.0.0.1:2567
    ```
 
-   In each client choose a callsign and role and select **Play**. Create a room in the first, then join it from the others. Confirm the crew appears together; ready the players, choose an Engineer and start. The debug client accepts `ws://`; an exported release client requires `wss://`. Debug builds also let the room leader add and remove bots; hosted release workers do not.
+   In each client choose a callsign and role and select **Play**. Create a room in the first, then join it from the others. Confirm the crew appears together; ready the players, choose an Engineer and start. The debug client accepts `ws://`; an exported release client requires `wss://`. The room leader can add and remove lobby bots when the worker runs a debug build, as in the source setup above. Release workers support bots as replacements after a disconnect vote.
 
 4. Quit the clients and press Ctrl-C in the service terminal. An ordinary stop closes managed workers and ends their rooms. Keep the same key and state directory for a directory-only restart that should recover live workers; do not delete them while workers may be running. The state directory retains leases and the drain flag across restarts. A fresh temporary directory gives an independent rehearsal; remove it only after stopping the service and workers.
 

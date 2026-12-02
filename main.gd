@@ -56,6 +56,8 @@ const LobbyClient = preload("res://multiplayer/lobby-client.gd")
 const WORKER_LIVE_MS := 4800  # leave time for packet polling and menu processing inside the 5 s deadline
 const MAX_SNAPSHOT_BYTES := 1_048_576
 enum Connection { DIRECTORY, RESERVING, CONNECTING, ADMITTED, CREW, MATCH }
+const BotDoorPolicy = preload("res://src/ai/bot-door-policy.gd")
+var bot_door_policy: BotDoorPolicy
 var sim
 var worker: MatchWorker
 var directory: LobbyClient
@@ -129,6 +131,8 @@ var name_edit: LineEdit
 var role_opt: OptionButton
 var status: Label
 var play_btn: Button
+var solo_btn: Button
+var solo := false
 var directory_controls: VBoxContainer
 var create_btn: Button
 var refresh_btn: Button
@@ -240,7 +244,7 @@ func _host_worker() -> void:
 		return
 	# The dedicated simulation clock follows elapsed time without smoothing against render frames.
 	Engine.physics_jitter_fix = 0.0
-	sim = GameSim.new()
+	sim = _new_sim()
 	worker = MatchWorker.new(sim, config, Time.get_ticks_msec())
 	multiplayer.server_relay = false
 	multiplayer.multiplayer_peer = peer
@@ -256,7 +260,7 @@ func _host(play: bool) -> void:
 			push_error(why)
 		return
 	multiplayer.multiplayer_peer = peer
-	sim = GameSim.new()
+	sim = _new_sim()
 	geometry = sim.world
 	if play:
 		my_id = 1
@@ -306,6 +310,9 @@ func _request_room(room_id := "") -> void:
 
 
 func _reservation_rejected(code: String) -> void:
+	# an offline crew owns the title screen until it is left; a late directory callback must not touch it
+	if solo:
+		return
 	if connection == Connection.CONNECTING and code == "room_started":
 		_back_to_menu("Match already running")
 		return
@@ -327,7 +334,7 @@ func _reservation_rejected(code: String) -> void:
 
 
 func _on_assignment(ticket: Dictionary) -> void:
-	if connection != Connection.RESERVING:
+	if solo or connection != Connection.RESERVING:
 		return
 	var endpoint = ticket.get("udpEndpoint")
 	var remaining = ticket.get("ttlMs")
@@ -400,6 +407,7 @@ func _back_to_menu(why: String) -> void:
 	if directory:
 		directory.cancel_request()
 	connection = Connection.DIRECTORY
+	solo = false
 	admission.clear()
 	admission_deadline = 0
 	worker_linked = false
@@ -411,6 +419,9 @@ func _back_to_menu(why: String) -> void:
 		multiplayer.multiplayer_peer.close()
 	multiplayer.multiplayer_peer = null
 	sim = null
+	if bot_door_policy:
+		bot_door_policy.queue_free()
+		bot_door_policy = null
 	snap = {}
 	my_id = 0
 	local_tp = -1
@@ -433,6 +444,8 @@ func _back_to_menu(why: String) -> void:
 
 
 func _worker_disconnected() -> void:
+	if solo:
+		return
 	if connection == Connection.CONNECTING:
 		_back_to_menu("Match worker disconnected during admission" if worker_linked else "Could not reach the match worker. UDP may be blocked.")
 	else:
@@ -665,14 +678,55 @@ func dev_args(args) -> void:
 			sim.teleport(me, b.pos + Vector2(2.5 * T, 0.5 * T))
 
 # --- local match (solo and the debug ENet host) --------------------------------------------------------
+func _new_sim() -> GameSim:
+	var game := GameSim.new()
+	if not OS.is_debug_build():
+		return game
+	var squad_mode := OS.get_environment("HTD_BOT_SQUAD")
+	if squad_mode in ["local", "openrouter", "openrouter-first", "openrouter-survival"]:
+		if bot_door_policy:
+			bot_door_policy.queue_free()
+			bot_door_policy = null
+		game.bot_squad = preload("res://src/ai/bot-squad.gd").new()
+		if squad_mode != "local":
+			bot_door_policy = BotDoorPolicy.new("openrouter")
+			add_child(bot_door_policy)
+			game.bot_squad.advice = bot_door_policy.choose_squad
+			game.bot_squad.model_first = squad_mode in ["openrouter-first", "openrouter-survival"] and bot_door_policy.mode == "openrouter"
+			game.bot_squad.local_survival = game.bot_squad.model_first and squad_mode == "openrouter-survival"
+		return game
+	var policy := OS.get_environment("HTD_BOT_POLICY")
+	if policy.is_empty():
+		policy = OS.get_environment("HTD_BOT_DOOR_POLICY")
+	if policy in ["local", "openrouter"]:
+		if bot_door_policy:
+			bot_door_policy.queue_free()
+		bot_door_policy = BotDoorPolicy.new(policy)
+		add_child(bot_door_policy)
+		game.bot_decision_policy = bot_door_policy.choose
+	return game
+
 func start_local() -> void:
 	multiplayer.multiplayer_peer = null
-	sim = GameSim.new()
+	sim = _new_sim()
 	# the local host renders: draw from the simulation's own colliders instead of building a second copy
 	if geometry == null:
 		geometry = sim.world
 	my_id = 1
 	sim.add_player(1, self.get_player_name(), role_opt.selected)
+
+func start_solo() -> void:
+	# Cancel any pending join so a late callback cannot interrupt the offline crew.
+	directory_open = false
+	_back_to_menu("")
+	solo = true
+	if directory:
+		directory.close()
+	self.start_local()
+	sim.action(1, "add_bot", 0)
+	sim.action(1, "add_bot", 0)
+	sim.action(1, "start", 0)
+	_directory_ui()
 
 func back_to_menu(why) -> void:
 	_back_to_menu(why)
@@ -934,8 +988,9 @@ func _process(delta: float) -> void:
 	var in_game = ph in ["day", "dusk", "night", "result"]
 	menu_panel.visible = ph == ""
 	lobby_panel.visible = ph == "lobby" and (connection == Connection.CREW or not directory_open)
-	# a managed room reports the neutral vote result through the banner instead of the result panel
-	banner.visible = (in_game and ph != "result") or (ph == "result" and snap.get("result") == "no_winner")
+	# a managed room reports the neutral vote result through the banner instead of the result panel; the solo
+	# pause overlay covers the banner, so it hides only for the overlay (its own guard, not the HUD layout)
+	banner.visible = self.phase_banner_visible(ph)
 	front.visible = not in_game
 	if front.visible:
 		front.queue_redraw()
@@ -952,7 +1007,7 @@ func _process(delta: float) -> void:
 		self.close_build()
 	# the large map covers the middle of the screen: the radio line waits until it closes
 	# the large map and the workbench tab hide the radio line
-	banner.text = "Match ended by vote" if ph == "result" and snap.get("result") == "no_winner" else ("" if map_big or craft_open else snap.get("msg", ""))
+	banner.text = "Match ended by vote" if ph == "result" and result_without_winner() else ("" if map_big or craft_open else snap.get("msg", ""))
 	# the night bar pushes the boss bar down (src/ai/view/Main.EnemyView.cs); the banner moves down with it
 	var boss_shown: bool = ph == "night" and snap.get("en", []).any(func(e): return e[1] == GameSim.BOSS)
 	banner.offset_top = 86 + NIGHT_BAR_H if boss_shown else 60 + NIGHT_BAR_H if ph == "night" else 86
@@ -1045,12 +1100,23 @@ func _process(delta: float) -> void:
 		var r = 4.0 * T * (1.3 if me[1] == 0 else 1.0)
 		my_light.texture_scale = lerpf(30.0 * T, r, night) * 2.0 / 256.0
 
+# The phase banner belongs to a running match. The solo pause overlay hides it independently of the HUD
+# layout: it must never draw over the pause panel, and a paused solo client still owns the banner state.
+func phase_banner_visible(ph: String) -> bool:
+	if paused:
+		return false
+	var in_game: bool = ph in ["day", "dusk", "night", "result"]
+	return (in_game and ph != "result") or (ph == "result" and result_without_winner())
+
 func lobby_ui() -> void:
 	var eng: bool = false
 	var ids: Array = snap.ps.keys()
 	var managed: bool = connection == Connection.CREW or snap.has("room")
 	var room: Dictionary = snap.get("room", {})
-	var ready: Array = room.get("ready", [])
+	var development: bool = room.get("development", false)
+	var leader: bool = my_id == snap.leader
+	var can_manage_bots := leader and (not managed or development)
+	var ready_peers: Array = room.get("ready", [])
 	var bots: Array = room.get("bots", [])
 	var humans: int = ids.size() - bots.size()
 	for i in roster.size():
@@ -1063,31 +1129,33 @@ func lobby_ui() -> void:
 			var bot: bool = id < 0 or id in bots
 			eng = eng or p[1] == 2
 			row.name.text = Cs.s(p[0]) + ("  / YOU" if id == my_id else "")
-			var readiness: String = "Ready" if id in ready else "Not ready"
-			row.meta.text = Cs.s(GameSim.ROLES[p[1]]) + ("  ·  " + readiness if managed and not bot else ("  ·  AI teammate" if id < 0 else "  ·  You"))
-			row.badge.text = "LEADER" if id == snap.leader else ("BOT" if bot else ("READY" if id in ready else "CREW"))
+			# A managed room reports readiness; a direct room names the local player, remote humans and AI.
+			# Both a negative bot id and a managed bot identifier mean an AI teammate.
+			var readiness: String = "Ready" if id in ready_peers else "Not ready"
+			var who: String = "AI teammate" if bot else (readiness if managed else ("You" if id == my_id else "Crew"))
+			row.meta.text = Cs.s(GameSim.ROLES[p[1]]) + "  ·  " + who
+			row.badge.text = "LEADER" if id == snap.leader else ("BOT" if bot else ("READY" if id in ready_peers else "CREW"))
 			row.badge.add_theme_color_override("font_color", ROLE_COL[p[1]])
 			row.icon.texture = self.portrait(p[1])
 			row.name.modulate = Color.WHITE
 		else:
 			row.name.text = "Open crew slot"
 			row.name.modulate = Color("64788A")
-			row.meta.text = "Add a bot to fill this slot"
+			row.meta.text = "Add a bot to fill this slot" if can_manage_bots else "Waiting for a crewmate"
 			row.badge.text = "%02d" % [i + 1]
 			row.badge.add_theme_color_override("font_color", Color("435768"))
 	lobby_count.text = "%d / 5 CREW" % [ids.size()]
 	lobby_text.text = snap.get("msg", "")
-	var leader: bool = my_id == snap.leader
 	start_btn.text = "START EXPEDITION  >" if leader else "WAITING FOR LEADER"
 	var reason := ""
 	# a development room with a bot may start from one Ready human
-	var dev_start: bool = managed and OS.is_debug_build() and not bots.is_empty() and not ready.is_empty()
+	var dev_start := development and not bots.is_empty() and not ready_peers.is_empty()
 	if dev_start:
 		start_btn.text = "DEVELOPMENT START  >" if leader else "WAITING FOR LEADER"
 	if not eng:
 		reason = "An Engineer is required to start."
-	elif managed and ready.size() != humans and not dev_start:
-		var waiting: int = humans - ready.size()
+	elif managed and ready_peers.size() != humans and not dev_start:
+		var waiting: int = humans - ready_peers.size()
 		reason = "1 player still needs to mark Ready." if waiting == 1 else "%d players still need to mark Ready." % waiting
 	start_btn.disabled = not leader or not reason.is_empty()
 	lobby_hint.text = reason if not reason.is_empty() else "Ready"
@@ -1100,8 +1168,8 @@ func lobby_ui() -> void:
 	mode_opt.disabled = not leader
 	ready_btn.visible = managed
 	ready_btn.disabled = not snap.ps.has(my_id)
-	ready_btn.text = "Mark not ready" if my_id in ready else "Mark ready"
-	bot_row.visible = leader and (not managed or OS.is_debug_build())
+	ready_btn.text = "Mark not ready" if my_id in ready_peers else "Mark ready"
+	bot_row.visible = can_manage_bots
 	if bot_buttons.size() == 2:
 		bot_buttons[0].disabled = ids.size() >= 5
 		bot_buttons[1].disabled = not ids.any(func(id): return id < 0 or id in bots)
@@ -1123,6 +1191,9 @@ func _directory_ui() -> void:
 	var offline: bool = directory.state in [LobbyClient.State.CLOSED, LobbyClient.State.OFFLINE, LobbyClient.State.DEGRADED]
 	var idle: bool = connection == Connection.DIRECTORY
 	play_btn.visible = not directory_open
+	# Play Solo stays on the title screen in every directory state, so an offline server never blocks a crew
+	if solo_btn:
+		solo_btn.visible = not solo
 	directory_controls.visible = directory_open
 	create_btn.visible = online
 	create_btn.disabled = not idle or not directory.create_available
@@ -1213,7 +1284,6 @@ func capture_shot(path) -> void:
 func _draw() -> void:
 	if cam == null or not snap.get("ph", "") in ["day", "dusk", "night", "result"]:
 		return
-	var font = ThemeDB.fallback_font
 	var visible_size = get_viewport_rect().size / cam.zoom
 	var view = Rect2(cam.position - visible_size / 2, visible_size).grow(8 * T)
 	var h = GameSim.HALF
@@ -1421,7 +1491,7 @@ func _draw() -> void:
 		var p = snap.ps[id]
 		var pf = local_pos if id == my_id else shown_p.get(id, p[2])
 		if not self.hidden_in_base(Vector2(pf)) and not hidden_outside_interior(Vector2(pf)):
-			self.player_ui(id, p, pf, font)
+			self.draw_player_progress(p, pf)
 	for f in fx:
 		if self.hidden_in_base(Vector2(f.pos)) or hidden_outside_interior(Vector2(f.pos)):
 			continue
@@ -1541,7 +1611,7 @@ func char_(key_, skin, foot, aim, s, mod_, lock = null, activity = null, play = 
 	draw_texture_rect_region(tex, Rect2(foot - anchor * s, size * s), Rect2(Vector2(f, dir) * size, size), mod_)
 
 # How a node looks as it is gathered (broken stages, chips): src/world/view/Main.NodeBreak.cs
-func player_ui(id, p, foot, font) -> void:
+func draw_player_progress(p, foot) -> void:
 	var r = T * 0.42
 	var pos = foot - Vector2(0, 0 if p[5] == 1 else LIFT)
 	if p[20] > 0:
@@ -1549,14 +1619,6 @@ func player_ui(id, p, foot, font) -> void:
 	var prog: float = float(p[14] if p[14] > 0 else 1.0 - p[13] / 2.0 if p[13] > 0 else p[21])
 	if prog > 0:
 		draw_arc(pos, r + 8, -PI / 2, -PI / 2 + TAU * prog, 24, Color(0.6, 2.0, 0.8), 3)
-	# just above the head
-	var top = foot - Vector2(0, (10.0 if p[5] != 0 else CHAR_H) + 2)
-	if id != my_id and p[5] != 2:
-		self.bar(top, T, p[3] / p[4], Color("3DBE5A"))
-	var label = Cs.s(p[0]) + ("  DOWN %d" % [p[6]] if p[5] == 1 else "  DEAD" if p[5] == 2 else "")
-	var lp = top + Vector2(-2 * T, -6)
-	draw_string_outline(font, lp, label, 1, 4 * T, 7, 2, INK)
-	draw_string(font, lp, label, 1, 4 * T, 7, NEON_RED if p[5] != 0 else Color.WHITE)
 
 func bump(pos, r) -> Variant:
 	# Keeps the local player's feet out of trees, rocks, the lighthouse and workbench, resource nodes
@@ -1776,6 +1838,8 @@ func draw_hud() -> void:
 	# the arrow home, under every panel (src/world/view/Main.BaseArrow.cs)
 	if ph != "result":
 		self.draw_base_arrow(c, ct)
+		if not map_big and not craft_open:
+			self.draw_overhead_names(c, ct, Vector2(vs))
 	for p in popups:
 		# nothing pops up from inside the base while you are outside (src/world/view/Main.BaseFog.cs)
 		if self.hidden_in_base(Vector2(p.pos)):
@@ -1795,17 +1859,29 @@ func draw_hud() -> void:
 		self.draw_pause(c, vs)
 		return
 	# top right: phase + timer
-	var tl = "%d:%02d" % [int(maxf(snap.t, 0)) / 60, int(maxf(snap.t, 0)) % 60]
+	var tl := match_clock(int(maxf(snap.t, 0)))
 	var phase_line = {"day": "DAY %d/5" % [snap.k], "dusk": "DUSK", "night": "NIGHT %d/5" % [snap.k], "result": "RESULT"}[ph]
-	self.text(c, Vector2(0, 24), "%s   %s" % [phase_line, tl], 16, Color.WHITE, 2, vs.x - 12, true)
+	var clock_text := "%s   %s" % [phase_line, tl]
+	var clock_w: float = font_title.get_string_size(clock_text, HORIZONTAL_ALIGNMENT_LEFT, -1, roundi(16 * TITLE_SCALE)).x + 12
+	c.draw_rect(Rect2(vs.x - 6 - clock_w, 5, clock_w, 25), Color(0.04, 0.05, 0.07, 0.75))
+	self.text(c, Vector2(0, 24), clock_text, 16, Color.WHITE, 2, vs.x - 12, true)
 	if ph == "day":
-		var vote_hint = "skip %d/%d (V)" % [snap.votes, snap.need]
-		self.text(c, Vector2(0, 40), vote_hint, 11, Color(1, 1, 1, 0.6), 2, vs.x - 12)
+		var mine: bool = my_id in snap.get("voters", [])
+		var vote_action := "V: withdraw vote" if mine else "V: vote to skip"
+		if not snap.has("voters"):
+			vote_action = "V: day vote"
+		var vote_hint := vote_action + "  ·  %d/%d" % [snap.votes, snap.need]
+		if GameSim.DAY_MAX - float(snap.t) < GameSim.DAY_MIN:
+			vote_hint += "  ·  Skips from %s left" % match_clock(ceili(GameSim.DAY_MAX - GameSim.DAY_MIN))
+		self.text(c, Vector2(0, 40), vote_hint, 11, Color.WHITE if mine else Color(1, 1, 1, 0.6), 2, vs.x - 12)
 	if snap.ext >= 0:
 		self.text(c, Vector2(0, 40), "EXTENSION %ds" % [snap.ext], 12, NEON_RED, 2, vs.x - 12)
 	# Locator radio checklist and assembly progress (day and night).
-	if ph != "result" and not map_big:
-		self.draw_supply_row(c, float(vs.x) - 12, 50.0 if snap.ext >= 0 else 34.0)
+	if bag_open or build_open:
+		map_big = false
+	var radio := locator_radio_rect(float(vs.x))
+	if radio.has_area():
+		self.draw_supply_row(c, radio)
 	# top centre: generator + doors (under the large map, which takes the middle of the screen)
 	var cx = vs.x / 2
 	if not map_big:
@@ -1845,12 +1921,14 @@ func draw_hud() -> void:
 		self.panel(c, Rect2(8, y - 16, 150, 32))
 		c.draw_circle(Vector2(24, y), 12, INK)
 		c.draw_circle(Vector2(24, y), 10, col if p[5] == 0 else col.darkened(0.6))
-		self.text(c, Vector2(40, y - 3), Cs.s(p[0]) + (" (you)" if id == my_id else ""), 11, Color.WHITE)
+		self.text(c, Vector2(40, y - 3), Cs.s(p[0]), 11, Color.WHITE, 0, 110)
+		var team_role: String = GameSim.ROLES[p[1]] + (" · You" if id == my_id else "")
+		self.text(c, Vector2(40, y + 10), team_role, 9, col.lightened(0.28))
 		if p[5] == 0:
-			c.draw_rect(Rect2(40, y + 3, 110, 5), INK)
-			c.draw_rect(Rect2(40, y + 3, 110 * p[3] / p[4], 5), Color("3DBE5A"))
+			c.draw_rect(Rect2(108, y + 5, 42, 5), INK)
+			c.draw_rect(Rect2(108, y + 5, 42 * p[3] / p[4], 5), Color("3DBE5A"))
 		else:
-			self.text(c, Vector2(40, y + 11), "DOWN %ds" % [p[6]] if p[5] == 1 else "DEAD", 10, NEON_RED)
+			self.text(c, Vector2(108, y + 10), "DOWN %ds" % [p[6]] if p[5] == 1 else "DEAD", 8, NEON_RED, 0, 42)
 		y += 38
 	if me == null:
 		return
@@ -1863,12 +1941,13 @@ func draw_hud() -> void:
 	self.text(c, hp_c + Vector2(-40, 24), "/%d" % [me[4]], 10, Color(1, 1, 1, 0.7), 1, 80)
 	# beside it: the armour worn (no bag slot), then the bandages and healing flasks carried
 	self.draw_stat_slots(c, Vector2(vs), me)
-	self.text(c, Vector2(92, vs.y - 46), GameSim.ROLES[me[1]].to_upper(), 12, ROLE_COL[me[1]], 0, -1.0, true)
+	var role_name: String = GameSim.ROLES[me[1]].to_upper()
+	var role_w: float = font_title.get_string_size(role_name, HORIZONTAL_ALIGNMENT_LEFT, -1, roundi(12 * TITLE_SCALE)).x + 10
+	c.draw_rect(Rect2(90, vs.y - 60, role_w, 18), Color(0.04, 0.05, 0.07, 0.75))
+	self.text(c, Vector2(92, vs.y - 46), role_name, 12, ROLE_COL[me[1]], 0, -1.0, true)
 	if me[5] != 0:
 		self.text(c, Vector2(0, vs.y / 2 + 40), "DOWN  %ds" % [me[6]] if me[5] == 1 else "DEAD", 18, NEON_RED, 1, vs.x, true)
 	# top left: minimap (M shows it large); any open panel takes over from the large map
-	if bag_open or craft_open or build_open:
-		map_big = false
 	self.draw_minimap(c, vs, me)
 	# teammates and supplies, pinned to the screen edge when out of view, over the side panels
 	# (ui/gameplay/Main.TeamMarkers.cs)
@@ -1878,11 +1957,14 @@ func draw_hud() -> void:
 	if not map_big:
 		self.draw_hotbar(c, vs, me)
 		self.draw_interaction_hint(c, vs, me, ph)
-	self.draw_build_menu(c, vs, me)
+	self.draw_build_menu(c, vs, me, radio)
 	self.draw_bag(c, vs, me)
 	self.draw_hurt_flash(c, vs)
 	self.draw_result(c, vs)
 	self.draw_pause(c, vs)
+
+static func match_clock(seconds: int) -> String:
+	return "%d:%02d" % [floori(seconds / 60.0), seconds % 60]
 
 # red screen edges after a hit
 func draw_hurt_flash(c, vs) -> void:
@@ -2103,12 +2185,14 @@ func build_ui() -> void:
 	self.style_primary(play_btn)
 	play_btn.custom_minimum_size.y = 32
 	play_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	# Play asks the hosted directory for a room; a debug build can also start solo with --autoplay
-	play_btn.pressed.connect(func():
-		var signal_args = []
-		self._open_directory()
-	)
+	# Play asks the hosted directory for a room; Play Solo starts the offline crew with two bots
+	play_btn.pressed.connect(_open_directory)
 	menu.add_child(play_btn)
+	solo_btn = self.ui_button("PLAY SOLO")
+	solo_btn.size_flags_horizontal = 0
+	solo_btn.tooltip_text = "Start an offline crew with two AI teammates"
+	solo_btn.pressed.connect(start_solo)
+	menu.add_child(solo_btn)
 	self._build_directory_ui()
 	status.add_theme_font_size_override("font_size", 11)
 	status.add_theme_color_override("font_color", Color("F2B544"))
@@ -2162,7 +2246,7 @@ func build_ui() -> void:
 		names.add_theme_constant_override("separation", 1)
 		names.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		var pname = self.ui_label("Open crew slot", 13)
-		var meta = self.ui_label("Add a bot to fill this slot", 10, Color("8499AC"))
+		var meta = self.ui_label("", 10, Color("8499AC"))
 		names.add_child(pname)
 		names.add_child(meta)
 		row.add_child(names)
@@ -5121,12 +5205,15 @@ static func draw_component_icon(c, kind: int, at: Vector2, scale: float) -> void
 static func _draw_component_icon_box(x: float, y: float, w: float, h: float, hex_, at, c, scale) -> void:
 	c.draw_rect(Rect2(at + Vector2(x, y) * scale, Vector2(w, h) * scale), Color(hex_))
 
-func draw_supply_row(c, right: float, y: float) -> void:
-	var rescue = snap.get("rescue", null)
-	if rescue == null:
-		return
+func locator_radio_rect(width: float) -> Rect2:
+	if snap.get("rescue") == null or map_big or snap.get("ph") == "result":
+		return Rect2()
+	var top := 62.0 if snap.ext >= 0 else 46.0
+	return Rect2(width - 244, top, 232, 66)
+
+func draw_supply_row(c, box_: Rect2) -> void:
+	var rescue = snap.rescue
 	var built: bool = rescue[1]
-	var box_ = Rect2(right - 232, y + 12, 232, 66)
 	var cw = c
 	c.draw_rect(box_, ep("192027"))
 	c.draw_rect(box_, SUPPLY_COL, false, 1)
@@ -5571,10 +5658,11 @@ func draw_build_preview() -> void:
 	var half: Vector2 = Vector2(0.5 * T, 1.5 * T) if build_vert else Vector2(1.5 * T, 0.5 * T)
 	draw_rect(Rect2(spot - half, half * 2), col)
 
-func draw_build_menu(c, vs, me) -> void:
+func draw_build_menu(c, vs, me, radio: Rect2) -> void:
 	if not build_open:
 		return
-	var box_: Rect2 = Rect2(vs.x - 330, 98, 320, 112)
+	var top := radio.end.y + 6.0 if radio.has_area() else 66.0
+	var box_: Rect2 = Rect2(vs.x - 330, top, 320, 112)
 	self.panel(c, box_)
 	self.text(c, box_.position + Vector2(10, 16), "BUILD", 10, GOLD, 0, -1.0, true)
 	var unlock: int = snap.get("unlock", 0)
@@ -5752,7 +5840,7 @@ func craft_block(me, i: int) -> Variant:
 	if radio != null and float(radio[2]) > 0 and Cs.s(me[22]) == "craft" and int(me[26]) < 0:
 		return "Release E to stop assembling the radio first"
 	if tier != 3 and tier > snap.get("unlock", 0):
-		return "Unlocks after night 1" if tier == 1 else "Unlocks after the first boss"
+		return craft_unlock_hint(tier)
 	if r[5] and me[1] != 2:
 		return "Only an Engineer can do this"
 	if GameSim.kind_of(id) == "armour" and GameSim.ARMOUR_ITEMS.find(id) <= int(me[9]):
@@ -5794,10 +5882,14 @@ func draw_craft_panel(c, vs) -> void:
 	var lw: float = self.craft_left_w(p)
 	for t in range(3):
 		var tab: Rect2 = craft_tier_button(v, t)
-		var open: bool = t == 3 or t <= snap.get("unlock", 0)
+		var open: bool = t <= snap.get("unlock", 0)
 		c.draw_rect(tab, Color(0.35, 0.29, 0.14, 0.95) if craft_tier == t else Color(0.08, 0.09, 0.12, 0.9))
 		c.draw_rect(tab, GOLD if craft_tier == t else Color(1, 1, 1, 0.2), false, 1.0)
-		self.text(c, Vector2(tab.position.x, tab.position.y + 18), ("BASIC" if t == 0 else "STONE" if t == 1 else "TITANIUM") + ("" if open else " [locked]"), 11, GOLD if open else Color.GRAY, 1, tab.size.x, true)
+		var tier_label: String = ["BASIC", "STONE", "TITANIUM"][t]
+		self.text(c, tab.position + Vector2(0, 18 if open else 11), tier_label, 10, GOLD if open else Color.LIGHT_GRAY, 1, tab.size.x, true)
+		if not open:
+			self.text(c, tab.position + Vector2(0, 22), craft_unlock_hint(t), 8, Color.LIGHT_GRAY, 1, tab.size.x)
+	self.text(c, p.position + Vector2(0, 28), "C / Esc: close", 11, Color.LIGHT_GRAY, 2, p.size.x - 20)
 	var busy: int = int(me[26])
 	for i in range(GameSim.RECIPES.size()):
 		if int(GameSim.RECIPES[i][2]) == craft_tier:
@@ -5816,6 +5908,9 @@ func draw_craft_panel(c, vs) -> void:
 		bx += 108
 	c.draw_line(Vector2(p.position.x + 20 + lw + 12, p.position.y + HEAD_H), Vector2(p.position.x + 20 + lw + 12, p.end.y - 14), Color(1, 1, 1, 0.12), 1.0)
 	self.draw_craft_detail(c, me, v, self.craft_detail(p), mouse, busy)
+
+static func craft_unlock_hint(tier: int) -> String:
+	return "Clear Night 1" if tier == 1 else "Defeat first boss"
 
 func draw_craft_card(c, me, i: int, card: Rect2, mouse: Vector2, busy: int) -> void:
 	var r = GameSim.RECIPES[i]
@@ -6214,12 +6309,17 @@ func draw_stat_slots(c, vs: Vector2, me) -> void:
 		if n <= 0:
 			c.draw_rect(Rect2(x + 1, y + 1, 34, 24), Color(0.08, 0.07, 0.1, 0.6))
 		self.text(cw, Vector2(x + 18, y + 23), Cs.s(n), 10, Color.WHITE if n > 0 else Color(1, 1, 1, 0.45), 2, 16)
+		if id == "bandage":
+			self.text(cw, Vector2(x, y + 36), "Q", 9, Color.LIGHT_GRAY, 1, 36)
 		x += 40
 	if me[1] == 1:
-		# the Healer's own flasks (not an item)
 		_draw_stat_slots_box(36, me[10] > 0, c, x, y)
-		self.hex(cw, Vector2(x + 18, y + 13), 9, Color("3DBE5A"))
-		self.text(cw, Vector2(x, y + 17), "+%d" % [me[10]], 10, Color.WHITE, 1, 36)
+		c.draw_rect(Rect2(x + 1, y + 1, 34, 24), Color("3DBE5A", 0.22) if me[10] > 0 else Color(0.05, 0.1, 0.07, 0.6))
+		self.hex(cw, Vector2(x + 13, y + 13), 8, Color("3DBE5A"))
+		self.text(cw, Vector2(x + 20, y + 17), "+%d" % [me[10]], 10, Color.WHITE if me[10] > 0 else Color(1, 1, 1, 0.45), 0, -1.0)
+		var selected = me[7][int(me[25])]
+		var flask_cue := "Role" if selected != null and GameSim.is_tactical_use(selected[0]) else "RMB"
+		self.text(cw, Vector2(x, y + 36), flask_cue, 9, Color.LIGHT_GRAY, 1, 36)
 
 # local function Box of the method above
 func _draw_stat_slots_box(w: float, lit: bool, c, x, y) -> void:
@@ -6278,7 +6378,9 @@ func draw_slot(c, r: Rect2, s, selected: bool, key_) -> void:
 	self.draw_item_icon(c, s[0], r.get_center(), 2.0)
 	if s[1] > 1:
 		self.text(c, Vector2(r.position.x, r.end.y - 3), Cs.s(s[1]), 11, Color.WHITE, 2, r.size.x - 3, true)
-	if GameSim.is_bow(s):
+	if Cs.s(s[0]) == "starter_bow":
+		self.text(c, r.position + Vector2(0, 12), "∞", 13, Color(0.6, 1.0, 0.8), 2, r.size.x - 4)
+	elif GameSim.is_bow(s):
 		# the arrows loaded in the bow: a small arrow and the count, red when it is empty
 		var n: int = GameSim.loaded(s)
 		self.draw_item_icon(c, "arrow", r.end - Vector2(30, 8), 1.0)
@@ -6293,7 +6395,9 @@ func draw_hotbar(c, vs, me) -> void:
 		self.draw_slot(c, Rect2(x0 + i * (SLOT + SLOT_GAP), y0, SLOT, SLOT), me[7][i], i == int(me[25]), Cs.s(i + 1))
 	var selected = me[7][int(me[25])]
 	if selected != null and GameSim.is_tactical_use(Cs.s(selected[0])):
-		self.text(c, Vector2(0, y0 - 8), GameSim.item_name(selected[0]), 11, GOLD, 1, vs.x)
+		self.text(c, Vector2(0, y0 - 8), "%s  ·  LMB / RMB: use" % GameSim.item_name(selected[0]), 11, GOLD, 1, vs.x)
+	elif me[8] == "fists":
+		self.text(c, Vector2(0, y0 - 8), "Bare hands  ·  LMB: punch", 11, Color.LIGHT_GRAY, 1, vs.x)
 	if me.size() > 30 and me[30]:
 		self.text(c, Vector2(0, y0 - 42), "HASTE +20%", 11, Color("F0C76B"), 1, vs.x)
 	if me.size() > 31 and float(me[31]) > 0:
@@ -6345,8 +6449,12 @@ func draw_bag(c, vs, me) -> void:
 	c.draw_rect(frame_, Color("10151C"))
 	c.draw_rect(frame_, GOLD, false, 1.5)
 	self.text(c, all.position + Vector2(0, -14), "YOUR BAG", 11, GOLD, 0, -1.0, true)
-	self.text(c, Vector2(frame_.position.x, all.end.y + 28), "Drag items to take / store   |   Tab close", 10, Color(1, 1, 1, 0.6), 1, frame_.size.x)
-	if slots.size() > GameSim.INV_SLOTS:
+	var with_chest: bool = slots.size() > GameSim.INV_SLOTS
+	var foot_txt := "Drag to rearrange  ·  G: give or drop  ·  Tab: close"
+	if with_chest:
+		foot_txt = "Drag between bag and %s  ·  Tab: close" % ("island chest" if bag_exploration_chest >= 0 else "base storage")
+	self.text(c, Vector2(frame_.position.x, all.end.y + 28), foot_txt, 10, Color(1, 1, 1, 0.6), 1, frame_.size.x)
+	if with_chest:
 		var first: Rect2 = Rect2(slots[GameSim.INV_SLOTS][2])
 		self.text(c, first.position + Vector2(0, -14), "ISLAND CHEST (8 slots)" if bag_exploration_chest >= 0 else "BASE STORAGE (shared)", 11, GOLD, 0, -1.0, true)
 	var sto = exploration_chest_slots() if bag_exploration_chest >= 0 else snap.get("sto", [])
@@ -6391,14 +6499,18 @@ func inventory_mouse(ev) -> bool:
 # ---- ui/gameplay/Main.Minimap.cs
 # Owner: Mai Thien Ngon. Minimap (top left) so players do not get lost on the island: it shows the part of the
 # island around you, and M shows the whole island large. Each landmark is a dot where its structure stands
-# (WorldGeometry.LmAt), named in black on the large map, the labels kept apart from each other.
-# The ground (sea and shallows, beach, grass, safe zone, woods, hills, pond, swamp, concrete) is drawn once into a
-# pixel image; landmark dots, towers, doors, pads, teammates, you and the camera view are drawn on top
-# every frame. Walking into a landmark's area shows its name at the top of the screen.
+# (WorldGeometry.LmAt), with high-contrast labels kept apart on the large map.
+# The ground (sea and shallows, beach, grass, safe zone, woods, hills, pond, swamp, concrete) ships as one image,
+# baked offline by tools/BakeIslandMap.tscn from the same geometry (src/world/island-map-texture.gd); landmark
+# dots, towers, doors, pads, teammates, you and the camera view are drawn on top every frame. Nothing paints
+# terrain here: baking it on the first HUD frame froze match joins for about 2.8 s.
+# Walking into a landmark's area shows its name at the top of the screen.
 # Enemies are not shown: the GDD only shows what players can see (section 6.1).
 const MAP_PX: int = 120
 # the ground image has twice the pixels, so the large map stays sharp
-const MAP_TEX: int = 360
+const MAP_TEX: int = IslandMapTexture.SIZE
+# the baked terrain both map sizes draw, imported with the client rather than baked on the first HUD frame
+const MAP_TEXTURE: Texture2D = preload("res://art/maps/island_map.png")
 var map_big = false
 # the terrain image, drawn with hard pixels on the linearly filtered HUD
 var map_tex
@@ -6407,10 +6519,11 @@ var here_now
 var here_since: float = -99.0
 const MAP_INK: Color = Color("141210")
 const MAP_HALO: Color = Color(0.96, 0.93, 0.84, 0.75)
+const MAP_LABEL: Color = Color(0.98, 0.96, 0.88)
 
-# world half-width covered by the map: the island plus a strip of sea
+# world half-width covered by the map: the island plus a strip of sea (the painter's own reach)
 static func map_reach() -> float:
-	return 82.0 * IslandMap.SCALE * float(T)
+	return IslandMapTexture.reach()
 # world half-width the small map shows round you
 const MINI_VIEW: float = 41.0
 
@@ -6425,79 +6538,9 @@ static func kind_colour(kind) -> Color:
 	return Color("F2C27D") if kind == "base" or kind == "titanium" else Color("A8D18A") if kind == "wood" else Color("B3E0A3") if kind == "herb" else Color("E8D6AD") if kind == "stone" else Color("DEADD6") if kind == "swamp" else Color("9BD1D1")
 
 func build_map_texture() -> void:
-	var im = Image.create_empty(MAP_TEX, MAP_TEX, false, Image.FORMAT_RGBA8)
-	var reach: float = map_reach()
-	var per: float = 2 * reach / MAP_TEX
-	var half: Vector2 = Vector2(GameSim.HALF)
-	var safe: float = float(GameSim.SAFE_D)
-	var tile: float = float(T)
-	var sc: float = IslandMap.SCALE
-	var deep: Color = Color("163346")
-	var sand: Color = Color("CDB688")
-	var shallow = [Color("1E4256"), Color("27546A"), Color("33707F")]
-	var outer: Color = Color("5A6F3A")
-	var inner: Color = Color("6E8548")
-	var woods: Color = Color("4C6230")
-	var floor_: Color = Color("4F4B42")
-	var wall_: Color = Color("CFC5AC")
-	var terrain = geometry
-	var shade_box = IslandMap.shade.map(func(s): return bounds(s, 0))
-	var ground_mask = LandmarkGroundMask.new(terrain, Rect2(Vector2.ONE * -reach, Vector2.ONE * (2 * reach)), 3)
-	for y in range(MAP_TEX):
-		for x in range(MAP_TEX):
-			var p = Vector2((x + 0.5) * per - reach, (y + 0.5) * per - reach)
-			var d: float = IslandMap.depth(p)
-			var col: Color = Color(0, 0, 0, 0)
-			if d < 0:
-				col = shallow[2] if d > -2 * sc * tile else shallow[1] if d > -5 * sc * tile else shallow[0] if d > -9 * sc * tile else deep
-			elif not IslandMap.on_grass(p):
-				col = sand
-			elif absf(p.x) < half.x and absf(p.y) < half.y:
-				col = wall_ if absf(p.x) > half.x - per or absf(p.y) > half.y - per else floor_
-			else:
-				col = inner if float(WorldGeometry.wall_dist(p)) < safe else outer
-				for i in range(IslandMap.shade.size()):
-					if shade_box[i].has_point(p) and IslandMap.in_polygon(IslandMap.shade[i], p):
-						col = col.lerp(woods, 0.6)
-				for h in IslandMap.hills:
-					for k in range(h.rings.size()):
-						if p.distance_to(h.top) < 14 * sc * tile and IslandMap.in_polygon(h.rings[k], p):
-							col = Color("6E8048").lerp(Color("A49C7E"), float(k) / maxi(1, h.rings.size() - 1))
-				if p.distance_to(terrain.swamp_centre) < terrain.swamp_r * 0.85:
-					col = Color("55583A")
-				for pd in terrain.ponds:
-					if IslandMap.in_polygon(pd.edge, p):
-						col = Color("3B6A86")
-			if d >= 0:
-				for soil in WorldGeometry.landmark_soils:
-					if not terrain.lm_at.has(soil.id):
-						continue
-					var coverage: float = WorldGeometry.soil_coverage(soil, p - terrain.soil_centre(soil))
-					if coverage > 0 and ground_mask.can_paint(p, 3, true, false):
-						col = col.lerp(terrain.cave_ground_colour(p) if soil.id == 16 else Color(soil.hex), coverage)
-			# the rivers, and their bridges across them
-			if d >= 0 and IslandMap.in_river(p):
-				col = Color("9C7A4E") if IslandMap.on_bridge(p) else shallow[2]
-			elif d >= 0 and IslandMap.in_river(p, IslandMap.RIVER_BANK):
-				col = Color("6B6A45")
-			im.set_pixel(x, y, col)
-	for _it1 in terrain.floors:
-		var f = _it1[0]
-		var surface: Color = Color("A9A79C")
-		for site in terrain.lookouts.values():
-			if site.deck == f:
-				surface = Color("B4B69A" if site.id == 12 else "A8B9B0")
-		_build_map_texture_fill(f, surface, im, per, reach)
-	for d in IslandMap.docks:
-		_build_map_texture_fill(d, Color("8C7150"), im, per, reach)
-	map_tex = Cs.init(CanvasTexture.new(), {"diffuse_texture": ImageTexture.create_from_image(im), "texture_filter": CanvasItem.TEXTURE_FILTER_NEAREST})
-
-# local function Fill of the method above
-func _build_map_texture_fill(f: Rect2, col: Color, im, per, reach) -> void:
-	for py in range(int((f.position.y + reach) / per), int((f.end.y + reach) / per) + 1):
-		for px_ in range(int((f.position.x + reach) / per), int((f.end.x + reach) / per) + 1):
-			if px_ >= 0 and py >= 0 and px_ < MAP_TEX and py < MAP_TEX:
-				im.set_pixel(px_, py, col)
+	# The terrain ships baked (art/maps/island_map.png, tools/BakeIslandMap.tscn) and only pixel data changes it.
+	# Loading it keeps the packaged image available on the first gameplay frame; nothing paints here.
+	map_tex = self.pixel(MAP_TEXTURE)
 
 func map_rect(vs) -> Rect2:
 	if map_big:
@@ -6508,9 +6551,11 @@ func map_rect(vs) -> Rect2:
 	return Rect2(10, 10, MAP_PX, MAP_PX)
 
 func draw_minimap(c, vs, me) -> void:
+	# landmark dots read the world's landmark centres; nothing to mark before the world exists
+	if geometry == null:
+		return
+	# the terrain image is packaged, so both map sizes work on the first gameplay frame after a join
 	if map_tex == null:
-		if deco.size() == 0:
-			return
 		self.build_map_texture()
 	var ci = c
 	var r: Rect2 = self.map_rect(vs)
@@ -6527,13 +6572,11 @@ func draw_minimap(c, vs, me) -> void:
 	var texel: float = MAP_TEX / (2 * reach)
 	var src = Rect2((focus - Vector2.ONE * view + Vector2.ONE * reach) * texel, Vector2.ONE * (2 * view * texel))
 	c.draw_texture_rect_region(map_tex, r, src)
-	var w = geometry
 	if big:
-		for _it1 in IslandMap.bays:
-			var name = _it1[0]
-			var pos = _it1[1]
-			if inside.has_point(_draw_minimap_to(pos, focus, mid, scale)):
-				self.text(c, _draw_minimap_to(pos, focus, mid, scale) + Vector2(-50, 4), name.to_upper(), 9, Color.BLACK, 1, 100)
+		for bay in IslandMap.bays:
+			var bay_at := _draw_minimap_to(bay[1], focus, mid, scale)
+			if inside.has_point(bay_at):
+				self.text(c, bay_at + Vector2(-50, 4), bay[0].to_upper(), 9, MAP_LABEL, 1, 100)
 	# camera view
 	var ct = get_viewport().get_canvas_transform()
 	var screen: Vector2 = get_viewport_rect().size
@@ -6673,10 +6716,10 @@ func draw_landmark_dots(ci, inside: Rect2, to, big: bool) -> void:
 			label_plan.append([p, best, name])
 	for _it4 in label_plan:
 		var box_ = _it4[1]
-		var name = _it4[2]
+		var label = _it4[2]
 		var base: Vector2 = Vector2(box_.position.x + 2, box_.position.y + f.get_ascent(size))
-		ci.draw_string_outline(f, base, name, HORIZONTAL_ALIGNMENT_LEFT, -1, size, 1, Color.BLACK)
-		ci.draw_string(f, base, name, HORIZONTAL_ALIGNMENT_LEFT, -1, size, Color.BLACK)
+		ci.draw_string_outline(f, base, label, HORIZONTAL_ALIGNMENT_LEFT, -1, size, 1, Color.BLACK)
+		ci.draw_string(f, base, label, HORIZONTAL_ALIGNMENT_LEFT, -1, size, MAP_LABEL)
 
 # the name of the landmark you just walked into, for a few seconds under the radio line
 func draw_here_name(c, vs) -> void:
@@ -6814,6 +6857,32 @@ func draw_team_markers(c, ct: Transform2D, vs: Vector2) -> void:
 # markers already placed this frame, so two never sit on top of each other
 var placed = []
 
+# The HUD draws these labels without world tint and keeps the world renderer's visibility checks.
+func draw_overhead_names(c, ct: Transform2D, vs: Vector2) -> void:
+	var screen := Rect2(Vector2.ZERO, vs).grow(16)
+	for id in snap.ps:
+		var p = snap.ps[id]
+		var foot: Vector2 = Vector2(local_pos if id == my_id else shown_p.get(id, p[2]))
+		if self.hidden_in_base(foot) or hidden_outside_interior(foot):
+			continue
+		var state: int = int(p[5])
+		var head_top: Vector2 = foot - Vector2(0, (10.0 if state != 0 else CHAR_H) + 2)
+		var at: Vector2 = ct * head_top
+		if not screen.has_point(at):
+			continue
+		var label: String = Cs.s(p[0]) + ("  DOWN %d" % [p[6]] if state == 1 else "  DEAD" if state == 2 else "")
+		self.text(c, at + Vector2(-70, -6), label, 10, NEON_RED if state != 0 else Color.WHITE, 1, 140)
+		if id != my_id and state != 2:
+			c.draw_rect(Rect2(at - Vector2(25, 3), Vector2(50, 6)), INK)
+			c.draw_rect(Rect2(at - Vector2(24, 2), Vector2(48 * clampf(p[3] / p[4], 0, 1), 4)), Color("3DBE5A"))
+		if id == my_id and state == 0 and GameSim.inside_base(foot):
+			# The south wall's raised top is drawn in front of our sprite from this side.
+			var south_wall: Rect2 = GameSim.walls([true, true, true])[0]
+			if foot.y >= south_wall.position.y - WALL_H:
+				var marker: Vector2 = ct * foot
+				c.draw_circle(marker, 5, Color(0.04, 0.05, 0.07, 0.75))
+				c.draw_arc(marker, 4, 0, TAU, 16, ROLE_COL[p[1]].lightened(0.32), 1.5, true)
+
 # slides an edge marker along its edge until it is clear of the others
 func spread(at: Vector2, edge: Rect2) -> Vector2:
 	var upright: bool = absf(at.x - edge.position.x) < 1.0 or absf(at.x - edge.end.x) < 1.0
@@ -6847,7 +6916,7 @@ func dead_cross(c, at: Vector2) -> void:
 # Owner: Mai Thien Ngon. Pause overlay (Esc, section 6.3) and the result screen (section 2.5).
 # A solo match pauses while the overlay is open; a network match will keep running (FTR-04).
 var paused = false
-static var CONTROLS = ["WASD move   mouse aim   LMB attack (hold)", "E (hold) gather, repair, revive, pick up", "1-4 / wheel hotbar   Tab inventory   G give / drop", "Q bandage   RMB flask (Healer)   C workbench", "B build (Engineer)   F (hold) enter base at night", "V skip-day vote   M map   Ctrl + wheel zoom"]
+static var CONTROLS = ["WASD move   mouse aim   LMB attack (hold)", "E (hold) gather, repair, revive, pick up", "1-4 / wheel hotbar   Tab inventory   G give / drop", "Q bandage   RMB flask (Healer)   C workbench", "B build (Engineer)   T tower   R turn wall", "F (hold) enter base at night   V vote   M map", "Ctrl + wheel zoom"]
 
 func pause_button(vs, i: int) -> Rect2:
 	return Rect2(vs.x / 2 - 110, vs.y / 2 + 40 + i * 46, 220, 36)
@@ -6904,6 +6973,10 @@ func escape_key() -> void:
 func result_button(vs) -> Rect2:
 	return Rect2(vs.x / 2 - 110, vs.y / 2 + 150, 220, 38)
 
+func result_without_winner() -> bool:
+	var result = snap.get("result")
+	return result is String and result == "no_winner"
+
 # Solo rooms carry result as [win, cause, night]; a managed room carries "won"/"lost"/"no_winner" and the
 # same triple in result_info.
 func result_triple() -> Variant:
@@ -6922,7 +6995,7 @@ func draw_result(c, vs) -> void:
 	c.draw_rect(Rect2(0, 0, vs.x, vs.y), Color(0, 0, 0, 0.6))
 	var box_: Rect2 = Rect2(vs.x / 2 - 300, vs.y / 2 - 200, 600, 410)
 	self.panel(c, box_)
-	var neutral: bool = snap.get("result") == "no_winner"
+	var neutral := result_without_winner()
 	self.text(c, Vector2(box_.position.x, box_.position.y + 44), "MATCH ENDED" if neutral else ("MISSION COMPLETE" if win else "BEACON LOST"), 32, GOLD if win and not neutral else NEON_RED, 1, box_.size.x, true)
 	self.text(c, Vector2(box_.position.x, box_.position.y + 72), Cs.s(r[1]), 14, Color.WHITE, 1, box_.size.x)
 	self.text(c, Vector2(box_.position.x, box_.position.y + 92), "Night reached: %d / 5" % [r[2]], 12, Color(1, 1, 1, 0.7), 1, box_.size.x)

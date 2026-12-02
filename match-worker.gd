@@ -494,7 +494,8 @@ func _end_timeout(why: String) -> void:
 
 func snapshot(now: int) -> Dictionary:
 	var data: Dictionary = sim.snapshot()
-	data.room = {"name": last_name, "state": state(), "ready": ready.keys(), "bots": sim.players.values().filter(func(p): return p.bot).map(func(p): return p.id),
+	data.room = {"name": last_name, "state": state(), "development": development,
+		"ready": ready.keys(), "bots": sim.players.values().filter(func(p): return p.bot).map(func(p): return p.id),
 		"timeout": "connection" if connection_paused else timeout, "remainingMs": maxi(0, deadline - now) if not timeout.is_empty() else 0, "vacancies": vacancies.values(),
 		"votes": votes.values().count(true), "votesCast": votes.size(), "inputAcks": input_acks,
 		"noEngineer": not sim.players.values().any(func(p): return p.role == 2 and not vacancies.has(p.id))}
